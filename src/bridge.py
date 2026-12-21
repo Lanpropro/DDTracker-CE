@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import uuid
 
 from PySide6.QtCore import QObject, QEvent, QTimer, QProcess, QProcessEnvironment
 from PySide6.QtGui import QIcon
@@ -14,6 +15,9 @@ from ddm import plugins as api
 from .rooms import host_rooms, SCOPES, eligible
 from .report import TZ
 from .watch import WatchTimer
+
+
+MAX_PENDING = 512
 
 
 def root_path(entry):
@@ -92,6 +96,8 @@ class Bridge(QObject):
         self.panel = None
         self.next_presentation = 0
         self.proc = None
+        self.pending = {}
+        self.overflow = False
         self.running = False
         self.paused = False
         self.rooms = {}
@@ -187,6 +193,12 @@ class Bridge(QObject):
             self.page.show_logs()
 
     def reset(self, message):
+        # A manual restart may keep the same session. Never carry receipts across logins.
+        if self.pending:
+            first = next(iter(self.pending.values()))
+            if (first["generation"], first["uid"]) != self.key:
+                self.pending.clear()
+        self.overflow = False
         self.message = message
         self.account = {}
         self.directory = ""
@@ -256,15 +268,16 @@ class Bridge(QObject):
                     self.query()
 
         playing = {rid for rid, room in current.items() if room["playing"]}
-        if self.proc and not self.paused:
+        if not self.paused:
             selected = {rid: current[rid] for rid in playing if eligible(self.options["scope"], current[rid])}
             wall_ms = time.time_ns() // 1_000_000
-            self.watch.sample(selected, time.monotonic_ns() // 1_000_000, wall_ms)
-            if now - self.watch.saved_at >= 30:
-                self.flush_watch()
+            if self.proc:
+                self.watch.sample(selected, time.monotonic_ns() // 1_000_000, wall_ms)
+                if now - self.watch.saved_at >= 30:
+                    self.flush_watch()
             for rid in selected.keys() - self.playing:
-                self.send("local", data=dict(room_id=rid, kind="entry", ts=wall_ms,
-                                             uid=key[1], generation=key[0]))
+                self.queue_local(dict(room_id=rid, kind="entry", ts=wall_ms,
+                                      uid=key[1], generation=key[0]))
         # A brief hide, reconnect or pause is not a new room selection.
         self.playing = playing | {rid for rid in self.playing if current.get(rid, {}).get("wall")}
 
@@ -272,11 +285,22 @@ class Bridge(QObject):
         if not self.running or self.paused or self.ctx.window.isHidden():
             return
         self.sync()
-        if not self.proc or self.blocked or (event["generation"], event["uid"]) != self.key:
+        if self.blocked or not event["uid"] or (event["generation"], event["uid"]) != self.key:
             return
         rid = int(event["room_id"])
         if eligible(self.options["scope"], self.rooms.get(rid, {})):
-            self.send("local", data=event)
+            self.queue_local(event)
+
+    def queue_local(self, event):
+        if len(self.pending) >= MAX_PENDING:
+            if not self.overflow:
+                self.logging(f"待写入互动已达 {MAX_PENDING} 条，后续记录可能丢失")
+                self.overflow = True
+            return
+        receipt = uuid.uuid4().hex
+        self.pending[receipt] = dict(event)
+        if self.proc and self.account:
+            self.send("local", data=self.pending[receipt], receipt=receipt)
 
     def launch(self, account):
         self.inbox = bytearray()
@@ -296,7 +320,7 @@ class Bridge(QObject):
         p.errorOccurred.connect(lambda err: self.finished(p) if err == QProcess.FailedToStart else None)
         p.start(cmd, args)
         self.send("init", parent=os.getpid(), account=account, rooms=list(self.rooms.values()),
-                  root=self.root, split=self.options["split"])
+                  root=self.root, split=self.options["split"], pending=list(self.pending))
 
     def retry(self, msg):
         self.failures += 1
@@ -347,6 +371,7 @@ class Bridge(QObject):
         self.timer.stop()
         self.shutdown()
         self.key = None
+        self.pending.clear()
 
     def dispose(self):
         self.stop()
@@ -420,8 +445,19 @@ class Bridge(QObject):
         event = msg["event"]
         if event == "pong":
             return
+        if event == "recorded":
+            self.pending.pop(msg["receipt"], None)
+            self.overflow = False
+            return
         if event == "account":
-            self.account = msg["account"]
+            account = msg["account"]
+            if self.account or (account["generation"], account["uid"]) != self.key:
+                return
+            self.account = account
+            for receipt in msg.get("stored", ()):
+                self.pending.pop(receipt, None)
+            for receipt, data in self.pending.items():
+                self.send("local", data=data, receipt=receipt)
             self.directory = msg["directory"]
             self.message = ""
             self.failures = 0

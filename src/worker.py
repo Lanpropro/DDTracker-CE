@@ -100,12 +100,16 @@ class Session:
     def names(self):
         return {**self.library.names, **{rid: r["uname"] for rid, r in self.rooms.items()}}
 
-    def record(self, data):
+    def record(self, data, receipt=None):
         try:
             event = E.local_event(data, self.account)
+            if receipt:
+                event["receipt"] = receipt
             room = self.rooms.get(event["room"], {})
             self.library.append(event, room.get("uname") or str(event["room"]))
             self.dirty = True
+            if receipt:
+                self.output("recorded", receipt=receipt)
         except (ValueError, KeyError, TypeError, OSError):
             self.output("error", message="写入失败，请检查账号、目录和磁盘空间")
 
@@ -159,7 +163,7 @@ class Session:
             except (sqlite3.Error, OSError, OverflowError):
                 self.output("error", message="观看时长写入失败，请检查数据目录和磁盘空间")
         elif op == "local":
-            self.record(msg["data"])
+            self.record(msg["data"], msg.get("receipt"))
         elif op == "ping":
             self.output("pong")
         elif self.library and op == "query":
@@ -183,7 +187,10 @@ class Session:
             return
         if self.library.bad_lines:
             self.output("log", message="忽略 %d 条不完整记录，原文件已保留" % self.library.bad_lines)
-        self.output("account", account=self.account, directory=str(self.library.directory))
+        # A crash between append and acknowledgement must not duplicate a payment.
+        pending = set(self.options.get("pending", ()))
+        stored = pending.intersection(row.get("receipt") for row in self.library.raw) if pending else set()
+        self.output("account", account=self.account, directory=str(self.library.directory), stored=list(stored))
         self.output("status", version=len(self.library.raw))
         while True:
             msg = await queue.get()

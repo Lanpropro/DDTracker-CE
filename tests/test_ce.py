@@ -301,6 +301,7 @@ class HostTests(unittest.TestCase):
         bridge.last_seen = bridge.ping_at = float("inf")
         bridge.send = Mock()
         bridge.query = Mock()
+        bridge.account = ctx.local_bili_account.return_value
         bridge.page = Mock(version=bridge.previous_version)
         bridge.page.isVisible.return_value = True
         try:
@@ -327,6 +328,121 @@ class HostTests(unittest.TestCase):
                 self.assertEqual(sum(c.args[0] == "local" for c in bridge.send.call_args_list), 2)
         finally:
             host.close()
+
+    def test_retry_receipts_keep_order_and_account(self):
+        from PySide6.QtWidgets import QApplication, QWidget
+        from src.bridge import Bridge
+        app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.show()
+        self.addCleanup(host.close)
+        ctx = Mock(window=host)
+        account = dict(generation=1, uid=7, uname="A")
+        ctx.local_bili_account.return_value = account
+        ctx.local_bili_rooms.return_value = [dict(room_id=12, followed=True)]
+        bridge = Bridge(ctx, Path(__file__).resolve().parents[1] / "plugin.py")
+        bridge.running = True
+        bridge.key = (1, 7)
+        bridge.read = Mock()
+        bridge.retry("worker stopped")
+        bridge.retry_at = float("inf")
+        bridge.options["scope"] = "followed"
+        bridge.send = Mock()
+        event = dict(uid=7, generation=1, kind="danmu", text="first", room_id=12, ts=1767225600000)
+        bridge.record(event)
+        event["text"] = "second"
+        bridge.record(dict(event, room_id=99))
+        bridge.record(dict(event, generation=2))
+        bridge.paused = True
+        bridge.record(event)
+        bridge.paused = False
+        bridge.proc = Mock()
+        bridge.last_seen = bridge.ping_at = float("inf")
+        bridge.record(event)
+        bridge.handle(dict(event="account", account=account, directory="test"))
+        rows = [c.kwargs for c in bridge.send.call_args_list if c.args[0] == "local"]
+        self.assertEqual([row["data"]["text"] for row in rows], ["first", "second"])
+        bridge.handle(dict(event="recorded", receipt=rows[0]["receipt"]))
+        bridge.finished(bridge.proc)
+        bridge.proc = Mock()
+        bridge.send.reset_mock()
+        bridge.handle(dict(event="account", account=account, directory="test"))
+        self.assertEqual([c.kwargs for c in bridge.send.call_args_list if c.args[0] == "local"], rows[1:])
+        bridge.finished(bridge.proc)
+        bridge.proc = Mock()
+        bridge.handle(dict(event="account", account=account, directory="test", stored=[rows[1]["receipt"]]))
+        self.assertFalse(bridge.pending)
+        bridge.finished(bridge.proc)
+        bridge.record(event)
+        self.assertTrue(bridge.pending)
+        ctx.local_bili_account.return_value = dict(account, generation=2)
+        bridge.launch = Mock()
+        bridge.sync()
+        self.assertFalse(bridge.pending)
+        bridge.record(dict(event, generation=2))
+        self.assertTrue(bridge.pending)
+        ctx.local_bili_account.return_value = dict(account, uid=8, generation=2)
+        bridge.sync()
+        self.assertFalse(bridge.pending)
+        from unittest.mock import patch
+        with patch("src.bridge.MAX_PENDING", 2):
+            for i in range(4):
+                bridge.record(dict(event, generation=2, uid=8, text=str(i)))
+        self.assertEqual([item["text"] for item in bridge.pending.values()], ["0", "1"])
+        self.assertEqual(sum("待写入互动" in line for line in bridge.logs), 1)
+        bridge.stop()
+        self.assertFalse(bridge.pending)
+
+    def test_worker_restores_receipts_after_crash(self):
+        from PySide6.QtCore import QElapsedTimer, QEventLoop
+        from PySide6.QtWidgets import QApplication, QWidget
+        from src.bridge import Bridge
+
+        app = QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.show()
+        self.addCleanup(host.close)
+        ctx = Mock(window=host)
+        ctx.local_bili_account.return_value = dict(uid=7, generation=1, uname="A")
+        ctx.local_bili_rooms.return_value = [dict(room_id=12, uname="Test")]
+        bridge = Bridge(ctx, Path(__file__).resolve().parents[1] / "plugin.py")
+
+        def until(done):
+            timer = QElapsedTimer()
+            timer.start()
+            while not done() and timer.elapsed() < 12000:
+                app.processEvents(QEventLoop.AllEvents, 20)
+            self.assertTrue(done(), bridge.message)
+
+        with tempfile.TemporaryDirectory() as root:
+            bridge.root = root
+            bridge.running = True
+            try:
+                bridge.sync()
+                until(lambda: bool(bridge.account))
+                bridge.proc.kill()
+                until(lambda: bridge.proc is None)
+                event = dict(uid=7, generation=1, room_id=12, kind="gift", text="test",
+                             quantity=1, coins=1000, ts=1767225600000)
+                bridge.record(event)
+                receipt, = bridge.pending
+                bridge.retry_at = 0
+                bridge.sync()
+                until(lambda: bool(bridge.account) and not bridge.pending)
+                # Simulate losing the acknowledgement after the JSONL write.
+                bridge.proc.kill()
+                until(lambda: bridge.proc is None)
+                bridge.pending[receipt] = event
+                bridge.record(dict(event, ts=event["ts"] + 1))
+                bridge.retry_at = 0
+                bridge.sync()
+                until(lambda: bool(bridge.account) and not bridge.pending)
+            finally:
+                bridge.stop()
+            path, = (Path(root) / "7").glob("live_events.*.jsonl")
+            rows = [json.loads(line) for line in path.read_text("utf8").splitlines()]
+            self.assertEqual([r["ts"] for r in rows], [event["ts"], event["ts"] + 1])
+            self.assertEqual([r["total_coin"] for r in rows], [1000, 1000])
 
     def test_watch_scope_pause_and_stop(self):
         from unittest.mock import patch
