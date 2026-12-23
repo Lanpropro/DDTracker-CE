@@ -47,3 +47,5 @@ INTERACT_WORD_V2 消息的字段对应关系参考 https://github.com/bd-dxg/bil
 2026-12-19，DD监控室CE 维护侧更新 src/panel.py，移除互动记录双击弹窗，保留悬停提示，修正补录控件和直播间说明，补充测试与说明。
 
 2026-12-19，DD监控室CE 维护侧更新 src/library.py、src/panel.py、src/preview.py 和 src/report.py，调整其他互动分类名称与报告付费分页，补充测试与说明。
+
+2026-12-22 至 23 日，DD监控室CE 维护侧在 src/bridge.py 和 src/worker.py 中增加工作进程恢复后的回执补写与去重，更新 plugin.json 的最低本体版本至 1.1.5，同步补充测试和说明。

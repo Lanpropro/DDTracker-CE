@@ -89,6 +89,9 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(manifest["author"], "laplace-dragon")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(f"ddtracker-{manifest['version']}.zip", readme)
+        minimum = manifest["min_app_version"]
+        self.assertGreaterEqual(tuple(map(int, minimum.split("."))), (1, 1, 5))
+        self.assertIn(f"DD监控室CE {minimum} 及以上", readme)
         self.assertIn("github.com/laplace-dragon/DDTracker-CE/issues", readme)
         for permission in manifest["permissions"]:
             self.assertIn(permission, readme)
